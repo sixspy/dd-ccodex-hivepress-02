@@ -17,6 +17,20 @@
       </div>
     </div>
 
+    <div class="card">
+      <h2>封桶对账 · 结场戳 / 封桶戳对齐</h2>
+      <p class="muted">
+        甲路线口径：结场校验与正式封桶同一数据库事务，结场代次与结场戳同封桶号双外键对齐；
+        未结场桶批一律视作脏影，不得进入正式封桶区。
+      </p>
+      <div class="grid four" id="guardStats">
+        <div class="card" style="margin:0"><div class="muted">正式封桶</div><div class="stat" id="gFormal">…</div></div>
+        <div class="card" style="margin:0"><div class="muted">双键对齐</div><div class="stat" id="gAligned">…</div></div>
+        <div class="card" style="margin:0"><div class="muted">未结场正式脏行</div><div class="stat" id="gUnclosed">…</div></div>
+        <div class="card" style="margin:0"><div class="muted">错位脏影</div><div class="stat" id="gDirty">…</div></div>
+      </div>
+    </div>
+
     <div class="grid two">
       <div class="card">
         <h2>登记蜜桶</h2>
@@ -30,7 +44,7 @@
         <label>场次</label><select id="session_id"></select>
         <label>蜜桶</label><select id="drum_id"></select>
         <label>入桶公斤</label><input id="kg_filled" type="number" step="0.1" value="40" />
-        <label><input id="as_shadow" type="checkbox" /> 先落影子封桶匣</label>
+        <label><input id="as_shadow" type="checkbox" /> 先落影子封桶匣（仅草稿，结场对齐前不进正式区）</label>
         <div class="row"><button id="draft">起草</button></div>
       </div>
     </div>
@@ -45,9 +59,12 @@
 
     <div class="card">
       <h2>桶批</h2>
-      <p class="muted">正式封存要求场次已结场；封存后才计入桶余量，并允许采样定级。</p>
+      <p class="muted">
+        正式封存要求场次已结场且结场代次/结场戳对齐；未结场桶批仅显示「待结场·禁封」，
+        不会被标成齐套可封。封存后才计入桶余量，并允许采样定级。
+      </p>
       <table>
-        <thead><tr><th>桶批</th><th>场次</th><th>蜜桶</th><th>公斤</th><th>状态</th><th>操作</th></tr></thead>
+        <thead><tr><th>桶批</th><th>场次</th><th>蜜桶</th><th>公斤</th><th>状态 / 结场对齐</th><th>操作</th></tr></thead>
         <tbody id="fills"></tbody>
       </table>
     </div>
@@ -56,6 +73,22 @@
   <script>
     if (!HP.requireAuth()) throw 0;
     HP.mountNav("drums");
+
+    async function refreshGuard() {
+      try {
+        const g = await HP.api("/api/reconcile/seal-guard");
+        document.getElementById("gFormal").textContent = g.formal_seals;
+        document.getElementById("gAligned").textContent = g.aligned_seals;
+        const u = document.getElementById("gUnclosed");
+        u.textContent = g.unclosed_formal_seals;
+        u.style.color = g.unclosed_formal_seals > 0 ? "var(--bad, #c0392b)" : "";
+        const d = document.getElementById("gDirty");
+        d.textContent = g.dirty_shadow_seals;
+        d.style.color = g.dirty_shadow_seals > 0 ? "var(--bad, #c0392b)" : "";
+      } catch (e) {
+        HP.toast(e.message, true);
+      }
+    }
 
     async function refresh() {
       const drums = await HP.api("/api/drums");
@@ -66,7 +99,7 @@
         document.getElementById("session_id"),
         sessions,
         "id",
-        (s) => `${s.session_code}${s.closed ? "（已结）" : "（未结）"}`
+        (s) => `${s.session_code}${s.closed ? "（已结·代次" + (s.close_gen || 0) + "）" : "（未结）"}`
       );
       document.getElementById("drums").innerHTML = drums
         .map(
@@ -76,15 +109,29 @@
         .join("");
       document.getElementById("fills").innerHTML = fills
         .map((f) => {
-          const act = f.sealed
-            ? HP.badge("已封存", "seal")
-            : `<button data-seal="${f.id}" type="button">正式封存</button>`;
+          const closed = Number(f.session_closed) === 1;
+          // 结场闸：只有已封存（展示戳）或场次已结场（可正式封存）才给出正式动作；
+          // 未结场一律渲染禁用的「待结场·禁封」，杜绝误标齐套可封。
+          let act;
+          if (f.sealed) {
+            act = HP.badge("已封存", "seal");
+          } else if (closed) {
+            act = `<button data-seal="${f.id}" type="button">正式封存</button>`;
+          } else {
+            act = `<button class="secondary" disabled title="场次未结场：结场戳未落，禁止正式封桶">待结场·禁封</button>`;
+          }
+          const closeTag = f.sealed
+            ? HP.badge(`结场代次${f.close_gen || f.session_close_gen || 0}·已对齐`, "seal")
+            : closed
+              ? HP.badge("已结场·待封桶对齐", "seal")
+              : HP.badge("未结场", "bad");
+          const shadowTag = f.is_shadow ? " · 影子草稿" : "";
           return `<tr>
             <td>${HP.escapeHtml(f.fill_code)}</td>
             <td>${HP.escapeHtml(f.session_code)}</td>
             <td>${HP.escapeHtml(f.drum_code)}</td>
             <td>${f.kg_filled}</td>
-            <td>${HP.escapeHtml(f.status)}${f.is_shadow ? " · 影子" : ""}</td>
+            <td>${HP.escapeHtml(f.status)}${shadowTag}<br/>${closeTag}</td>
             <td>${act}</td>
           </tr>`;
         })
@@ -93,13 +140,17 @@
         btn.onclick = async () => {
           try {
             await HP.api(`/api/fills/${btn.dataset.seal}/seal`, { method: "POST" });
-            HP.toast("桶批已封存");
+            HP.toast("桶批已正式封存，结场戳已对齐");
             refresh();
+            refreshGuard();
           } catch (e) {
             HP.toast(e.message, true);
+            refresh();
+            refreshGuard();
           }
         };
       });
+      refreshGuard();
     }
 
     document.getElementById("createDrum").onclick = async () => {
@@ -111,6 +162,7 @@
             capacity_kg: Number(document.getElementById("capacity_kg").value),
           },
         });
+        HP.toast("桶已登记");
         refresh();
       } catch (e) {
         HP.toast(e.message, true);
@@ -129,7 +181,7 @@
             as_shadow: document.getElementById("as_shadow").checked,
           },
         });
-        HP.toast("桶批已起草");
+        HP.toast("桶批已起草（未结场不会进入正式封桶区）");
         refresh();
       } catch (e) {
         HP.toast(e.message, true);

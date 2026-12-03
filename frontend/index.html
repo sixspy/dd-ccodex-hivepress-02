@@ -50,10 +50,14 @@
         .join("");
 
       const dash = await HP.api("/api/dashboard");
+      const guard = dash.seal_guard || dash.drums.seal_guard || {};
+      const sealSub =
+        "余蜜 " + dash.drums.residual_kg_total + " kg · 对齐 " + (guard.aligned_seals ?? 0) +
+        " · 脏影 " + (guard.dirty_shadow_seals ?? 0);
       const cells = [
         ["蜂群", dash.yard.colony_count, "已锁 " + dash.yard.locked_count],
         ["摇蜜场次", dash.sessions.total, "进行中 " + dash.sessions.open_sessions],
-        ["封存桶批", dash.drums.sealed_fills, "余蜜 " + dash.drums.residual_kg_total + " kg"],
+        ["封存桶批", dash.drums.sealed_fills, sealSub],
         ["正式定级", dash.grades.formal_count, "影子 " + dash.grades.shadow_count],
       ];
       document.getElementById("stats").innerHTML = cells

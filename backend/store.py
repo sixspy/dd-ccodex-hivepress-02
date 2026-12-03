@@ -23,6 +23,7 @@ def open_db(path: Path | None = None) -> sqlite3.Connection:
     c = sqlite3.connect(str(p), check_same_thread=False)
     c.row_factory = sqlite3.Row
     c.execute("PRAGMA foreign_keys = ON")
+    c.execute("PRAGMA busy_timeout = 8000")
     return c
 
 
@@ -63,9 +64,21 @@ CREATE TABLE IF NOT EXISTS extract_sessions (
   status TEXT NOT NULL DEFAULT '进行中',
   closed INTEGER NOT NULL DEFAULT 0,
   closed_at TEXT DEFAULT '',
+  close_gen INTEGER NOT NULL DEFAULT 0,
+  close_token TEXT NOT NULL DEFAULT '',
   operator TEXT DEFAULT '',
   note TEXT DEFAULT '',
   created_at TEXT NOT NULL
+);
+
+-- 结场戳台账：一场次一枚结场代次/令牌，是正式封桶双外键对齐的落点（hivepress-02 甲路线）
+CREATE TABLE IF NOT EXISTS session_close_stamps (
+  id INTEGER PRIMARY KEY,
+  session_id INTEGER NOT NULL UNIQUE REFERENCES extract_sessions(id),
+  close_gen INTEGER NOT NULL,
+  close_token TEXT NOT NULL UNIQUE,
+  closed_at TEXT NOT NULL,
+  operator TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS session_super_links (
@@ -95,6 +108,9 @@ CREATE TABLE IF NOT EXISTS drum_fills (
   sealed INTEGER NOT NULL DEFAULT 0,
   seal_token TEXT DEFAULT '',
   sealed_at TEXT DEFAULT '',
+  close_gen INTEGER NOT NULL DEFAULT 0,
+  close_token TEXT NOT NULL DEFAULT '',
+  close_stamp_id INTEGER REFERENCES session_close_stamps(id),
   is_shadow INTEGER NOT NULL DEFAULT 0,
   status TEXT NOT NULL DEFAULT '草稿',
   operator TEXT DEFAULT '',
@@ -217,9 +233,42 @@ def write_journal(
     )
 
 
+def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    return {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+
+
+def migrate_schema(conn: sqlite3.Connection) -> None:
+    """旧库补齐 hivepress-02 结场/封桶对齐列（CREATE IF NOT EXISTS 不改已存在表）。"""
+    sess_cols = _table_columns(conn, "extract_sessions")
+    if sess_cols and "close_gen" not in sess_cols:
+        conn.execute(
+            "ALTER TABLE extract_sessions ADD COLUMN close_gen INTEGER NOT NULL DEFAULT 0"
+        )
+    if sess_cols and "close_token" not in sess_cols:
+        conn.execute(
+            "ALTER TABLE extract_sessions ADD COLUMN close_token TEXT NOT NULL DEFAULT ''"
+        )
+    fill_cols = _table_columns(conn, "drum_fills")
+    if fill_cols and "close_gen" not in fill_cols:
+        conn.execute(
+            "ALTER TABLE drum_fills ADD COLUMN close_gen INTEGER NOT NULL DEFAULT 0"
+        )
+    if fill_cols and "close_token" not in fill_cols:
+        conn.execute(
+            "ALTER TABLE drum_fills ADD COLUMN close_token TEXT NOT NULL DEFAULT ''"
+        )
+    if fill_cols and "close_stamp_id" not in fill_cols:
+        conn.execute(
+            "ALTER TABLE drum_fills ADD COLUMN close_stamp_id INTEGER "
+            "REFERENCES session_close_stamps(id)"
+        )
+    conn.commit()
+
+
 def init_schema(conn: sqlite3.Connection) -> None:
     conn.executescript(DDL)
     conn.commit()
+    migrate_schema(conn)
 
 
 def load_seed(conn: sqlite3.Connection) -> None:

@@ -1,10 +1,13 @@
 """摇蜜场次。"""
 from __future__ import annotations
 
+import secrets
 from datetime import datetime, timezone
 
 from backend import humid_stub, store
 from backend.policy import PolicyError, assert_colony_locked
+
+CLOSE_TOKEN_PREFIX = "CLS-"
 
 
 def list_sessions(conn) -> list[dict]:
@@ -79,26 +82,74 @@ def open_session(
 
 
 def close_session(conn, session_id: int, actor: str) -> dict:
+    """结场落戳（hivepress-02 甲路线，联改场次端）。
+
+    结场校验、结场代次推进、结场戳令牌与 session_close_stamps 台账写入
+    必须在【同一数据库事务】内完成；BEGIN IMMEDIATE 把并发的重复结场/封桶
+    双落戳串行化，落败方在锁内重读 closed 后拒写，绝不产生第二枚结场戳。
+    """
     row = get_session(conn, session_id)
     if not row:
         raise LookupError("场次不存在")
     if row["closed"]:
         raise PolicyError("场次已结场")
+
     now = datetime.now(timezone.utc).isoformat()
-    conn.execute(
-        "UPDATE extract_sessions SET closed=1, closed_at=?, status='已结场' WHERE id=?",
-        (now, session_id),
-    )
-    links = store.fetchall(
-        conn, "SELECT * FROM session_super_links WHERE session_id=?", (session_id,)
-    )
-    for lk in links:
-        conn.execute(
-            "UPDATE supers SET status='待归箱', updated_at=? WHERE id=?",
-            (now, lk["super_id"]),
+    close_token = f"{CLOSE_TOKEN_PREFIX}{secrets.token_hex(12)}"
+
+    # 复用上一线程连接时，先清掉异常请求可能残留的未决事务
+    if conn.in_transaction:
+        conn.rollback()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        fresh = store.fetchone(
+            conn,
+            "SELECT id, closed, close_gen FROM extract_sessions WHERE id=?",
+            (session_id,),
         )
-    store.write_journal(conn, actor, "extract.close", f"session:{session_id}", {})
-    conn.commit()
+        if not fresh:
+            raise LookupError("场次不存在")
+        if fresh["closed"]:
+            conn.rollback()
+            raise PolicyError("场次已结场")
+        close_gen = int(fresh["close_gen"] or 0) + 1
+
+        conn.execute(
+            """
+            UPDATE extract_sessions
+               SET closed=1, closed_at=?, status='已结场',
+                   close_gen=?, close_token=?
+             WHERE id=?
+            """,
+            (now, close_gen, close_token, session_id),
+        )
+        conn.execute(
+            """
+            INSERT INTO session_close_stamps(session_id, close_gen, close_token, closed_at, operator)
+            VALUES (?,?,?,?,?)
+            """,
+            (session_id, close_gen, close_token, now, actor),
+        )
+        links = store.fetchall(
+            conn, "SELECT * FROM session_super_links WHERE session_id=?", (session_id,)
+        )
+        for lk in links:
+            conn.execute(
+                "UPDATE supers SET status='待归箱', updated_at=? WHERE id=?",
+                (now, lk["super_id"]),
+            )
+        store.write_journal(
+            conn,
+            actor,
+            "extract.close",
+            f"session:{session_id}",
+            {"close_gen": close_gen, "close_token": close_token},
+        )
+        conn.commit()
+    except Exception:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
     return get_session(conn, session_id)
 
 

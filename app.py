@@ -1,6 +1,7 @@
 """hivepress · 蜂场摇蜜封桶定级台入口。"""
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 
 from fastapi import FastAPI, Header, HTTPException, Query, Request
@@ -28,17 +29,35 @@ FRONTEND = ROOT / "frontend"
 
 app = FastAPI(title="hivepress", version="1.0.0")
 _CONN = None
+_DB_LOCAL = threading.local()
+
+
+def _bootstrap_connection():
+    conn = store.bootstrap()
+    identity.ensure_demo_staff(conn)
+    optics_stub.ensure(conn)
+    humid_stub.ensure(conn)
+    conn.commit()
+    return conn
 
 
 def db():
+    """每工作线程一条 SQLite 连接。
+
+    hivepress-02 争用闸要求结场/封桶并发双落戳不发生跨连接事务撕裂：
+    旧实现所有请求共用一个 check_same_thread=False 连接，并发下会出现
+    “cannot start a transaction within a transaction” 等损坏。改为线程本地
+    连接后，写事务由 BEGIN IMMEDIATE + busy_timeout 在数据库层串行化。
+    ``_CONN`` 仅保留为启动引导连接与测试夹具的重置锚点。
+    """
     global _CONN
-    if _CONN is None:
-        _CONN = store.bootstrap()
-        identity.ensure_demo_staff(_CONN)
-        optics_stub.ensure(_CONN)
-        humid_stub.ensure(_CONN)
-        _CONN.commit()
-    return _CONN
+    conn = getattr(_DB_LOCAL, "conn", None)
+    if conn is None:
+        conn = _bootstrap_connection()
+        _DB_LOCAL.conn = conn
+        if _CONN is None:
+            _CONN = conn
+    return conn
 
 
 @app.on_event("startup")
@@ -130,9 +149,17 @@ def api_dashboard(authorization: str | None = Header(default=None)):
         "drums": drum_flow.drum_board(conn),
         "grades": grade_flow.grade_board(conn),
         "cold": cold_flow.cold_board(conn),
+        "seal_guard": drum_flow.seal_guard_report(conn),
         "optics": optics_stub.get_state(conn),
         "humid": humid_stub.get_state(conn),
     }
+
+
+@app.get("/api/reconcile/seal-guard")
+def api_seal_guard(authorization: str | None = Header(default=None)):
+    """对账看板·封桶对齐核验：未结场正式封桶即脏影，必须为 0。"""
+    actor_from(authorization)
+    return drum_flow.seal_guard_report(db())
 
 
 @app.get("/api/journal")
